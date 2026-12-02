@@ -20,8 +20,7 @@ void ofApp::setup(){
 
 void ofApp::update(){
 
-	string logLine = ofGetTimestampString() + " - write from the Main Thread";
-	ofxThreadSafeLog::one()->append(LOG_FILENAME, logLine);
+	ofxThreadSafeLog::one()->append(LOG_FILENAME, ofGetTimestampString() + " - write from the Main Thread");
 }
 
 
@@ -51,7 +50,7 @@ void MyThread::threadedFunction(){
 
 	while (isThreadRunning()) {
 		ofSleepMillis(4);
-		string logLine = ofGetTimestampString() + " - writing from background thread " + ofToString(tID);
-		ofxThreadSafeLog::one()->append(LOG_FILENAME, logLine);
+		ofxThreadSafeLog::one()->append(LOG_FILENAME,
+			ofGetTimestampString() + " - writing from background thread " + ofToString(tID));
 	}
 }

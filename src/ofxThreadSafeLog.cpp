@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <map>
 #include <thread>
+#include <utility>
 
 ofxThreadSafeLog::ofxThreadSafeLog(): slots(new Slot[capacity]) {
 	for (std::size_t i = 0; i < capacity; ++i) slots[i].sequence.store(i, std::memory_order_relaxed);
@@ -56,7 +57,8 @@ bool ofxThreadSafeLog::tryDequeue(Entry &entry) {
 	}
 }
 
-void ofxThreadSafeLog::append(std::string logFile, std::string line) {
+template <typename MakeEntry>
+void ofxThreadSafeLog::enqueue(MakeEntry makeEntry) {
 	std::size_t state = producers.load(std::memory_order_relaxed);
 	do {
 		if (state & closedBit) return;
@@ -65,11 +67,41 @@ void ofxThreadSafeLog::append(std::string logFile, std::string line) {
 		std::atomic<std::size_t> &count;
 		~ProducerGuard() { count.fetch_sub(1, std::memory_order_release); }
 	} guard{producers};
-	if (alsoPrintToConsole.load(std::memory_order_relaxed)) {
-		ofLogNotice(ofFilePath::getFileName(logFile)) << line;
-	}
-	Entry entry{std::move(logFile), std::move(line)};
+	Entry entry = makeEntry();
 	while (!tryEnqueue(entry)) std::this_thread::yield();
+}
+
+template <typename File, typename Line>
+void ofxThreadSafeLog::appendImpl(File &&logFile, Line &&line) {
+	enqueue([&] {
+		if (alsoPrintToConsole.load(std::memory_order_relaxed)) {
+			ofLogNotice(ofFilePath::getFileName(logFile)) << line;
+		}
+		return Entry{std::forward<File>(logFile), std::forward<Line>(line), {}};
+	});
+}
+
+void ofxThreadSafeLog::append(const std::string &logFile, const std::string &line) {
+	appendImpl(logFile, line);
+}
+
+void ofxThreadSafeLog::append(const std::string &logFile, std::string &&line) {
+	appendImpl(logFile, std::move(line));
+}
+
+void ofxThreadSafeLog::append(std::string &&logFile, const std::string &line) {
+	appendImpl(std::move(logFile), line);
+}
+
+void ofxThreadSafeLog::append(std::string &&logFile, std::string &&line) {
+	appendImpl(std::move(logFile), std::move(line));
+}
+
+void ofxThreadSafeLog::appendBatch(std::string logFile, std::function<std::vector<std::string>()> makeLines) {
+	if (!makeLines) return;
+	enqueue([&] {
+		return Entry{std::move(logFile), {}, std::move(makeLines), alsoPrintToConsole.load(std::memory_order_relaxed)};
+	});
 }
 
 void ofxThreadSafeLog::close() {
@@ -97,7 +129,36 @@ void ofxThreadSafeLog::threadedFunction() {
 				file->open(entry.file, ofFile::WriteOnly, false);
 				it = logs.emplace(std::move(entry.file), std::move(file)).first;
 			}
-			*it->second << ofGetTimestampString("%Y/%m/%d %H:%M:%S") << " - " << entry.line << std::endl;
+			auto &file = *it->second;
+			const auto timestamp = ofGetTimestampString("%Y/%m/%d %H:%M:%S");
+			if (entry.makeLines) {
+				try {
+					constexpr std::size_t consoleChunkSize = 16 * 1024;
+					const auto module = entry.mirrorBatch ? ofFilePath::getFileName(entry.file) : std::string();
+					std::string consoleChunk;
+					for (const auto &line : entry.makeLines()) {
+						file << timestamp << " - " << line << '\n';
+						if (!entry.mirrorBatch) continue;
+						if (!consoleChunk.empty() && consoleChunk.size() + line.size() + 1 > consoleChunkSize) {
+							consoleChunk.pop_back();
+							ofLogNotice(module) << consoleChunk;
+							consoleChunk.clear();
+						}
+						consoleChunk += line;
+						consoleChunk += '\n';
+					}
+					file.flush();
+					if (!consoleChunk.empty()) {
+						consoleChunk.pop_back();
+						ofLogNotice(module) << consoleChunk;
+					}
+				}catch (const std::exception &error) {
+					ofLogError("ofxThreadSafeLog") << "Could not write log batch for " << entry.file << ": " << error.what();
+				}
+			}else{
+				file << timestamp << " - " << entry.line << std::endl;
+			}
+			entry.makeLines = {};
 		} else if (!isThreadRunning()) {
 			break;
 		} else {
